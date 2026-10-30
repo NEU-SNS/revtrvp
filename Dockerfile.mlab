@@ -1,10 +1,11 @@
-FROM ubuntu:18.04 as build_scamper
+FROM ubuntu:24.04 as build_scamper
 
 RUN dpkg --add-architecture i386
 
 RUN apt-get update && \
     apt-get install --yes \
       autoconf \
+      automake \
       build-essential \
       ca-certificates \
       coreutils \
@@ -14,6 +15,7 @@ RUN apt-get update && \
       inetutils-traceroute \
       init-system-helpers \
       iputils-ping \
+      libcap2-bin \
       libtool \
       python3 \
       tcpdump \
@@ -35,6 +37,15 @@ RUN mkdir -p scamper-src && \
 
 WORKDIR /scamper-src/scamper-cvs-20250401/
 # WORKDIR /scamper-src/scamper-cvs-20150901/
+
+# Apply the ICMP identifier partitioning patch, so that revtrvp's scamper and
+# other scamper instances on the same host (e.g. traceroute-caller on M-Lab
+# autonodes) can be given disjoint ICMP ID ranges via SCAMPER_ICMP_ID_BASE and
+# SCAMPER_ICMP_ID_RANGE. The patch changes Makefile.am, so regenerate the
+# build files.
+COPY patches/scamper-icmp-id-partitioning.patch /scamper-src/
+RUN patch -p1 < /scamper-src/scamper-icmp-id-partitioning.patch && \
+    autoreconf -fi
 RUN apt-get install --yes libc6-dev zlib1g-dev
 RUN apt-get install -y libssl-dev
 # RUN ./configure --enable-static --disable-shared CFLAGS="-static -lssl -lcrypto -lpthread  -lz -ldl -static-libgcc" LIBS="-lssl -lcrypto -lpthread  -lz -ldl"

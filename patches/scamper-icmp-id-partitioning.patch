@@ -1,0 +1,1093 @@
+From 9097e7e8afcb8eb032c108b27f192e4b400f10ab Mon Sep 17 00:00:00 2001
+From: Reverse Traceroute Team <revtr@ccs.neu.edu>
+Date: Fri, 30 Oct 2026 16:12:03 +0000
+Subject: [PATCH] scamper: avoid ICMP identifier collisions when multiple
+ instances share a host
+
+When several scamper processes run concurrently on the same host and share
+a network namespace (e.g. one instance per container, all on the same public
+IP), they each derive their ICMP identifier from getpid() & 0xffff.  Two
+instances can end up with the same value, causing ICMP replies to be routed
+to the wrong process and silently corrupting measurement results.  With
+containers this is likely: processes in separate PID namespaces often have
+the same small PIDs.
+
+This change adds optional ICMP identifier space partitioning, controlled by
+two environment variables:
+
+  SCAMPER_ICMP_ID_BASE   first identifier available to this instance
+  SCAMPER_ICMP_ID_RANGE  width of this instance's slice of the ID space
+
+When SCAMPER_ICMP_ID_RANGE is not set (the default) scamper behaves exactly
+as before.
+
+When SCAMPER_ICMP_ID_RANGE is set every ICMP identifier scamper chooses is
+confined to the slice [base, base+range):
+
+  - the default identifier is base + (getpid() % range);
+  - trace, tracelb and dealias, which historically set 0x8000 on the default
+    identifier, go through icmp_id_hibit(), which only sets that bit when
+    the space is not partitioned (otherwise an instance assigned the lower
+    half would be pushed into the upper half);
+  - when concurrent traces or pings within one instance collide on the
+    default identifier, the random fallback comes from random_icmp_id(),
+    which is also confined to the slice.
+
+Two instances configured with non-overlapping ranges therefore never use
+the same ICMP identifier.  A natural split for two co-located instances is
+BASE=0/RANGE=32768 and BASE=32768/RANGE=32768.
+
+Identifiers explicitly chosen by the user (e.g. trace -s, ping -s) are not
+affected.
+
+New files:
+  scamper/scamper_icmp_id.[ch]     pick_icmp_id(), random_icmp_id(),
+                                   icmp_id_hibit()
+  tests/unit_icmp_id.c             slice selection unit tests
+  tests/unit_icmp_id_concurrent.c  collision-fallback and high-bit tests
+
+Changed files:
+  scamper/scamper.c                pid_u16 = pick_icmp_id()
+  scamper/trace/scamper_trace_cmd.c, scamper/trace/scamper_trace_do.c,
+  scamper/tracelb/scamper_tracelb_cmd.c, scamper/dealias/scamper_dealias_cmd.c,
+  scamper/ping/scamper_ping_do.c   use the helpers above for ICMP IDs
+  scamper/Makefile.am, tests/Makefile.am, tests/unit-all.pl
+
+Tested on Linux (Ubuntu 22.04): full unit-all.pl suite passes, and packet
+captures confirm trace (icmp, icmp-paris), tracelb (icmp-echo) and ping
+(icmp-echo) use identifiers inside the configured slice, and the classic
+identifiers when no slice is configured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scamper/Makefile.am                   |   1 +
+ scamper/dealias/scamper_dealias_cmd.c |   3 +-
+ scamper/ping/scamper_ping_do.c        |   3 +-
+ scamper/scamper.c                     |   7 +-
+ scamper/scamper_icmp_id.c             | 172 +++++++++++++
+ scamper/scamper_icmp_id.h             |  31 +++
+ scamper/trace/scamper_trace_cmd.c     |  18 +-
+ scamper/trace/scamper_trace_do.c      |   5 +-
+ scamper/tracelb/scamper_tracelb_cmd.c |  16 +-
+ tests/Makefile.am                     |  17 +-
+ tests/unit-all.pl                     |   2 +
+ tests/unit_icmp_id.c                  | 202 ++++++++++++++++
+ tests/unit_icmp_id_concurrent.c       | 332 ++++++++++++++++++++++++++
+ 13 files changed, 795 insertions(+), 14 deletions(-)
+ create mode 100644 scamper/scamper_icmp_id.c
+ create mode 100644 scamper/scamper_icmp_id.h
+ create mode 100644 tests/unit_icmp_id.c
+ create mode 100644 tests/unit_icmp_id_concurrent.c
+
+diff --git a/scamper/Makefile.am b/scamper/Makefile.am
+index 339bd4b..041617f 100644
+--- a/scamper/Makefile.am
++++ b/scamper/Makefile.am
+@@ -13,6 +13,7 @@ scamper_SOURCES = \
+ 	../mjl_patricia.c \
+ 	../utils.c \
+ 	scamper.c \
++	scamper_icmp_id.c \
+ 	scamper_osinfo.c \
+ 	scamper_addr.c \
+ 	scamper_list.c \
+diff --git a/scamper/dealias/scamper_dealias_cmd.c b/scamper/dealias/scamper_dealias_cmd.c
+index 35e6f87..57ace93 100644
+--- a/scamper/dealias/scamper_dealias_cmd.c
++++ b/scamper/dealias/scamper_dealias_cmd.c
+@@ -41,6 +41,7 @@
+ #include "scamper_dealias_int.h"
+ #include "scamper_dealias_cmd.h"
+ #include "scamper_options.h"
++#include "scamper_icmp_id.h"
+ #include "scamper.h"
+ #include "mjl_list.h"
+ #include "utils.h"
+@@ -432,7 +433,7 @@ static int dealias_probedef_args_dm(scamper_dealias_probedef_t *def, char *str,
+ 	  goto err;
+ 	}
+       def->un.icmp.csum = csum;
+-      def->un.icmp.id   = scamper_sport_default();
++      def->un.icmp.id   = icmp_id_hibit(scamper_pid_u16());
+     }
+   else if(SCAMPER_DEALIAS_PROBEDEF_PROTO_IS_TCP(def))
+     {
+diff --git a/scamper/ping/scamper_ping_do.c b/scamper/ping/scamper_ping_do.c
+index 6f96759..93e8e2f 100644
+--- a/scamper/ping/scamper_ping_do.c
++++ b/scamper/ping/scamper_ping_do.c
+@@ -47,6 +47,7 @@
+ #include "scamper_task.h"
+ #include "scamper_probe.h"
+ #include "scamper_queue.h"
++#include "scamper_icmp_id.h"
+ #include "scamper_file.h"
+ #include "scamper_ping_do.h"
+ #include "scamper_icmp4.h"
+@@ -1790,7 +1791,7 @@ static void do_ping_sigs(scamper_task_t *task)
+ 		   */
+ 		  for(i=0; i<5; i++)
+ 		    {
+-		      random_u16(&ping->sport);
++		      ping->sport = random_icmp_id();
+ 		      if(ping->method == SCAMPER_PING_METHOD_ICMP_ECHO)
+ 			SCAMPER_TASK_SIG_ICMP_ECHO(sig, ping->sport);
+ 		      else
+diff --git a/scamper/scamper.c b/scamper/scamper.c
+index 833bc13..c554b98 100644
+--- a/scamper/scamper.c
++++ b/scamper/scamper.c
+@@ -60,6 +60,7 @@
+ #include "scamper_tcp4.h"
+ #include "scamper_rtsock.h"
+ #include "scamper_firewall.h"
++#include "scamper_icmp_id.h"
+ #include "scamper_priv.h"
+ #ifndef DISABLE_SCAMPER_PRIVSEP
+ #include "scamper_privsep.h"
+@@ -2166,11 +2167,7 @@ static int scamper(int argc, char *argv[])
+     }
+ 
+   /* determine a suitable default value for the source port in packets */
+-#ifndef _WIN32 /* windows does not have getpid */
+-  pid_u16       = getpid() & 0xffff;
+-#else
+-  pid_u16       = GetCurrentProcessId() & 0xffff;
+-#endif
++  pid_u16       = pick_icmp_id();
+   default_sport = pid_u16 | 0x8000;
+ 
+   /* allocate the cache of addresses for scamper to keep track of */
+diff --git a/scamper/scamper_icmp_id.c b/scamper/scamper_icmp_id.c
+new file mode 100644
+index 0000000..0f8f176
+--- /dev/null
++++ b/scamper/scamper_icmp_id.c
+@@ -0,0 +1,172 @@
++/*
++ * scamper_icmp_id.c
++ *
++ * ICMP identifier selection with allocated ID-space partitioning.
++ *
++ * When several scamper instances share a host network namespace they must not
++ * use the same 16-bit ICMP identifier, otherwise ICMP replies are delivered
++ * to the wrong instance.  Rather than scanning /proc at runtime, each instance
++ * can be statically assigned a non-overlapping slice of the identifier space
++ * via environment variables (set by the deployment layer, e.g. docker-compose):
++ *
++ *   SCAMPER_ICMP_ID_BASE   first ID available to this instance (default: 0)
++ *   SCAMPER_ICMP_ID_RANGE  number of IDs in this instance's slice
++ *
++ * Within its slice the instance derives a single identifier from its PID:
++ *
++ *   id = base + (getpid() % range)
++ *
++ * When concurrent tasks within the same instance collide on that default ID,
++ * scamper falls back to random_icmp_id() to pick an alternative.
++ * random_icmp_id() also confines its output to [base, base+range) so that
++ * the fallback can never escape into another instance's slice.
++ *
++ * Some methods (trace, tracelb, dealias) historically set the high bit of
++ * the PID-derived identifier.  They must go through icmp_id_hibit(), which
++ * only sets that bit when the ID space is not partitioned; otherwise an
++ * instance assigned the lower half would be pushed into the upper half.
++ *
++ * Cross-instance collisions are impossible as long as slices do not overlap.
++ * A natural split for two instances is BASE=0 / RANGE=32768 and
++ * BASE=32768 / RANGE=32768.
++ *
++ * $Id$
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++#include "internal.h"
++
++#include "scamper_debug.h"
++#include "scamper_icmp_id.h"
++#include "utils.h"
++
++/* Allocated slice for this instance, set once by pick_icmp_id(). */
++static uint16_t icmp_id_base  = 0;
++static uint16_t icmp_id_range = 0; /* 0 means unpartitioned (full space) */
++
++static uint32_t self_pid(void)
++{
++#ifndef _WIN32 /* windows does not have getpid */
++  return (uint32_t)getpid();
++#else
++  return (uint32_t)GetCurrentProcessId();
++#endif
++}
++
++/*
++ * pick_icmp_id_from:
++ *
++ * Choose an ICMP identifier for this process.
++ *
++ * When range == 0 (unpartitioned / default) the function uses the classic
++ * scamper behaviour: pid & 0xffff.  base is ignored in this mode.
++ *
++ * When range > 0 the identifier is confined to [base, base+range):
++ *   candidate = base + (pid % range)
++ * This guarantees that two instances configured with non-overlapping ranges
++ * can never produce the same ICMP identifier.
++ *
++ * Exposed for unit testing; the production entry point is pick_icmp_id().
++ */
++uint16_t pick_icmp_id_from(uint16_t base, uint16_t range)
++{
++  uint32_t pid = self_pid();
++  uint16_t candidate;
++
++  if(range == 0)
++    {
++      candidate = (uint16_t)(pid & 0xffff);
++      scamper_debug(__func__, "ICMP ID 0x%04x (default pid & 0xffff, pid=%u)",
++		    (unsigned)candidate, (unsigned)pid);
++    }
++  else
++    {
++      candidate = (uint16_t)(base + (pid % (uint32_t)range));
++      scamper_debug(__func__, "ICMP ID 0x%04x (base=0x%04x range=%u pid=%u)",
++		    (unsigned)candidate, (unsigned)base,
++		    (unsigned)range, (unsigned)pid);
++    }
++
++  return candidate;
++}
++
++/*
++ * random_icmp_id:
++ *
++ * Generate a random ICMP identifier confined to this instance's allocated
++ * slice [icmp_id_base, icmp_id_base+icmp_id_range).  When the instance is
++ * unpartitioned (icmp_id_range == 0) the full 16-bit space is used, which
++ * matches classic scamper behaviour.
++ *
++ * Used by trace_do and ping_do when the default identifier is already taken
++ * by a concurrent task, to ensure the fallback also stays within the slice.
++ */
++uint16_t random_icmp_id(void)
++{
++  uint16_t r;
++  random_u16(&r);
++  if(icmp_id_range == 0)
++    return r;
++  return (uint16_t)(icmp_id_base + ((uint32_t)r % (uint32_t)icmp_id_range));
++}
++
++/*
++ * icmp_id_hibit:
++ *
++ * Return id with the high bit set, as trace, tracelb and dealias have always
++ * done, unless the ID space is partitioned.  In that case id is returned
++ * unchanged so that it stays inside this instance's slice.
++ */
++uint16_t icmp_id_hibit(uint16_t id)
++{
++  if(icmp_id_range == 0)
++    return id | 0x8000;
++  return id;
++}
++
++/*
++ * pick_icmp_id:
++ *
++ * Production entry point.  Reads SCAMPER_ICMP_ID_BASE and
++ * SCAMPER_ICMP_ID_RANGE from the environment, stores the slice in the
++ * module-level statics (so random_icmp_id() and icmp_id_hibit() can use
++ * them), and delegates to pick_icmp_id_from().
++ *
++ * SCAMPER_ICMP_ID_RANGE is optional.  When absent the classic
++ * pid & 0xffff behaviour is used unchanged.  When present, the identifier
++ * is confined to [base, base+range); SCAMPER_ICMP_ID_BASE defaults to 0 if
++ * unset.
++ */
++uint16_t pick_icmp_id(void)
++{
++  const char *base_str  = getenv("SCAMPER_ICMP_ID_BASE");
++  const char *range_str = getenv("SCAMPER_ICMP_ID_RANGE");
++  uint32_t base, range;
++
++  /* No RANGE configured: fall back to classic pid & 0xffff */
++  icmp_id_base  = 0;
++  icmp_id_range = 0;
++  if(range_str == NULL || *range_str == '\0')
++    return pick_icmp_id_from(0, 0);
++
++  range = strtoul(range_str, NULL, 0);
++  base  = (base_str != NULL) ? strtoul(base_str, NULL, 0) & 0xffffu : 0;
++
++  /* Clamp: the slice must not extend past 0xffff */
++  if(range > 0x10000u - base)
++    range = 0x10000u - base;
++
++  /*
++   * A range of 65536 (the whole space) cannot be stored in 16 bits, and is
++   * equivalent to not partitioning at all.
++   */
++  if(range == 0 || range == 0x10000u)
++    return pick_icmp_id_from(0, 0);
++
++  icmp_id_base  = (uint16_t)base;
++  icmp_id_range = (uint16_t)range;
++
++  return pick_icmp_id_from((uint16_t)base, (uint16_t)range);
++}
+diff --git a/scamper/scamper_icmp_id.h b/scamper/scamper_icmp_id.h
+new file mode 100644
+index 0000000..c0cdb7e
+--- /dev/null
++++ b/scamper/scamper_icmp_id.h
+@@ -0,0 +1,31 @@
++/*
++ * scamper_icmp_id.h
++ *
++ * ICMP identifier selection with allocated ID-space partitioning.
++ *
++ * When multiple scamper instances share a host network namespace, each can
++ * be assigned a non-overlapping slice of the 16-bit ICMP identifier space via
++ * two environment variables:
++ *
++ *   SCAMPER_ICMP_ID_BASE   first ID in this instance's range  (default: 0)
++ *   SCAMPER_ICMP_ID_RANGE  width of this instance's range
++ *
++ * SCAMPER_ICMP_ID_RANGE is optional.  When absent, pick_icmp_id() returns
++ * the classic getpid() & 0xffff value and icmp_id_hibit() sets the high bit,
++ * so scamper behaves exactly as it did before.
++ *
++ * pick_icmp_id_from(base, range) is exposed for unit testing; range=0 selects
++ * the same classic fallback.
++ *
++ * $Id$
++ */
++
++#ifndef __SCAMPER_ICMP_ID_H
++#define __SCAMPER_ICMP_ID_H
++
++uint16_t pick_icmp_id_from(uint16_t base, uint16_t range);
++uint16_t pick_icmp_id(void);
++uint16_t random_icmp_id(void);
++uint16_t icmp_id_hibit(uint16_t id);
++
++#endif /* __SCAMPER_ICMP_ID_H */
+diff --git a/scamper/trace/scamper_trace_cmd.c b/scamper/trace/scamper_trace_cmd.c
+index cc73fbc..541acb5 100644
+--- a/scamper/trace/scamper_trace_cmd.c
++++ b/scamper/trace/scamper_trace_cmd.c
+@@ -44,6 +44,7 @@
+ #include "scamper_trace_int.h"
+ #include "scamper_trace_cmd.h"
+ #include "scamper_options.h"
++#include "scamper_icmp_id.h"
+ 
+ #include "mjl_splaytree.h"
+ #include "mjl_list.h"
+@@ -619,9 +620,6 @@ void *scamper_do_trace_alloc(char *str, char *errbuf, size_t errlen)
+       goto err;
+     }
+ 
+-  if(sport == -1)
+-    sport = scamper_sport_default();
+-
+   if((trace = scamper_trace_alloc()) == NULL)
+     {
+       snprintf(errbuf, errlen, "could not alloc trace");
+@@ -635,6 +633,20 @@ void *scamper_do_trace_alloc(char *str, char *errbuf, size_t errlen)
+ 
+   trace->type        = type;
+   trace->flags       = flags;
++
++  /*
++   * if the user did not choose a source port, use the default.  for
++   * icmp methods the sport is the ICMP ID, which must stay within this
++   * instance's ICMP ID slice.
++   */
++  if(sport == -1)
++    {
++      if(SCAMPER_TRACE_TYPE_IS_ICMP(trace))
++	sport = icmp_id_hibit(scamper_pid_u16());
++      else
++	sport = scamper_sport_default();
++    }
++
+   trace->attempts    = attempts;
+   trace->hoplimit    = hoplimit;
+   trace->squeries    = squeries;
+diff --git a/scamper/trace/scamper_trace_do.c b/scamper/trace/scamper_trace_do.c
+index dbf1bc7..80cda0e 100644
+--- a/scamper/trace/scamper_trace_do.c
++++ b/scamper/trace/scamper_trace_do.c
+@@ -52,6 +52,7 @@
+ #include "scamper_probe.h"
+ #include "scamper_rtsock.h"
+ #include "scamper_getsrc.h"
++#include "scamper_icmp_id.h"
+ #include "scamper_file.h"
+ #include "scamper_trace_do.h"
+ #include "scamper_addr2mac.h"
+@@ -4584,7 +4585,7 @@ static void do_trace_sigs(scamper_task_t *task)
+       else if(SCAMPER_TRACE_TYPE_IS_ICMP(trace))
+ 	{
+ 	  /* try the default ID value to start with */
+-	  trace->sport = scamper_pid_u16() | 0x8000;
++	  trace->sport = icmp_id_hibit(scamper_pid_u16());
+ 	  SCAMPER_TASK_SIG_ICMP_ECHO(sig, trace->sport);
+ 	  if(scamper_task_find(sig) != NULL)
+ 	    {
+@@ -4596,7 +4597,7 @@ static void do_trace_sigs(scamper_task_t *task)
+ 	       */
+ 	      for(i=0; i<5; i++)
+ 		{
+-		  random_u16(&trace->sport);
++		  trace->sport = random_icmp_id();
+ 		  SCAMPER_TASK_SIG_ICMP_ECHO(sig, trace->sport);
+ 		  if(scamper_task_find(sig) == NULL)
+ 		    break;
+diff --git a/scamper/tracelb/scamper_tracelb_cmd.c b/scamper/tracelb/scamper_tracelb_cmd.c
+index d2feff9..08b5321 100644
+--- a/scamper/tracelb/scamper_tracelb_cmd.c
++++ b/scamper/tracelb/scamper_tracelb_cmd.c
+@@ -43,6 +43,7 @@
+ #include "scamper_tracelb_int.h"
+ #include "scamper_tracelb_cmd.h"
+ #include "scamper_options.h"
++#include "scamper_icmp_id.h"
+ #include "utils.h"
+ 
+ #define TRACE_OPT_CONFIDENCE   1
+@@ -253,7 +254,7 @@ void *scamper_do_tracelb_alloc(char *str, char *errbuf, size_t errlen)
+   scamper_option_out_t *opts_out = NULL, *opt;
+   scamper_tracelb_t *trace = NULL;
+   uint8_t  type         = SCAMPER_TRACELB_TYPE_UDP_DPORT;
+-  uint16_t sport        = scamper_sport_default();
++  uint16_t sport        = 0;
+   uint8_t  confidence   = 95;
+   uint16_t dport        = (32768+666+1);
+   uint8_t  attempts     = 2;
+@@ -408,6 +409,19 @@ void *scamper_do_tracelb_alloc(char *str, char *errbuf, size_t errlen)
+       goto err;
+     }
+ 
++  /*
++   * if the user did not choose a source port, use the default.  for
++   * icmp-echo the sport is the ICMP ID, which must stay within this
++   * instance's ICMP ID slice.
++   */
++  if(sport == 0)
++    {
++      if(type == SCAMPER_TRACELB_TYPE_ICMP_ECHO)
++	sport = icmp_id_hibit(scamper_pid_u16());
++      else
++	sport = scamper_sport_default();
++    }
++
+   trace->sport        = sport;
+   trace->dport        = dport;
+   trace->tos          = tos;
+diff --git a/tests/Makefile.am b/tests/Makefile.am
+index 4afdde6..5a18fe5 100644
+--- a/tests/Makefile.am
++++ b/tests/Makefile.am
+@@ -53,7 +53,9 @@ noinst_PROGRAMS = \
+ 	unit_splaytree \
+ 	unit_string \
+ 	unit_timeval \
+-	fuzz_warts
++	fuzz_warts \
++	unit_icmp_id \
++	unit_icmp_id_concurrent
+ 
+ noinst_LTLIBRARIES = libcmdtest.la libosinfotest.la libscamperfiletest.la
+ 
+@@ -65,6 +67,7 @@ libcmdtest_la_SOURCES = \
+ 	../scamper/scamper_options.c \
+ 	../scamper/scamper_icmpext.c \
+ 	../scamper/scamper_ifname.c \
++	../scamper/scamper_icmp_id.c \
+ 	../mjl_splaytree.c \
+ 	../mjl_list.c \
+ 	common.c
+@@ -436,6 +439,18 @@ unit_timeval_CFLAGS = $(AM_CFLAGS)
+ unit_timeval_SOURCES = unit_timeval.c \
+ 	../utils.c
+ 
++unit_icmp_id_CFLAGS = -DBUILDING_SCAMPER
++unit_icmp_id_SOURCES = unit_icmp_id.c \
++	../scamper/scamper_icmp_id.c \
++	../utils.c \
++	common.c
++
++unit_icmp_id_concurrent_CFLAGS = -DBUILDING_SCAMPER
++unit_icmp_id_concurrent_SOURCES = unit_icmp_id_concurrent.c \
++	../scamper/scamper_icmp_id.c \
++	../utils.c \
++	common.c
++
+ unit_fds_CFLAGS = -DTEST_FDS
+ unit_fds_SOURCES = unit_fds.c \
+ 	../scamper/scamper_fds.c \
+diff --git a/tests/unit-all.pl b/tests/unit-all.pl
+index 116d8a8..5fbd327 100755
+--- a/tests/unit-all.pl
++++ b/tests/unit-all.pl
+@@ -32,6 +32,8 @@ my @tests = (
+     ["unit_ping_lib"],
+     ["unit_ping_warts", "check ."],
+     ["unit_prefixtree"],
++    ["unit_icmp_id"],
++    ["unit_icmp_id_concurrent"],
+     ["unit_splaytree"],
+     ["unit_string"],
+     ["unit_timeval"],
+diff --git a/tests/unit_icmp_id.c b/tests/unit_icmp_id.c
+new file mode 100644
+index 0000000..797701c
+--- /dev/null
++++ b/tests/unit_icmp_id.c
+@@ -0,0 +1,202 @@
++/*
++ * unit_icmp_id.c — unit tests for scamper_icmp_id.c
++ *
++ * Tests the ID-space partitioning logic introduced to avoid ICMP identifier
++ * collisions between scamper instances that share a host network namespace.
++ *
++ * Test cases:
++ *
++ *  1. default_pid       — range=0: id == getpid() & 0xffff
++ *  2. upper_half        — base=32768, range=32768: id in [32768, 65535]
++ *  3. lower_half        — base=0, range=32768: id in [0, 32767]
++ *  4. single_value      — range=1: id == base regardless of pid
++ *  5. base_ignored_without_range — range=0: base has no effect
++ *  6. no_overlap        — two non-overlapping ranges never produce same id
++ *  7. deterministic     — same base/range always yields same id for this pid
++ *  8. random_in_range   — random_icmp_id() stays within allocated slice
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++#include "internal.h"
++
++#include "../scamper/scamper_icmp_id.h"
++
++/* ── test functions ───────────────────────────────────────────────────────── */
++
++/* 1. Default (range=0): classic pid & 0xffff behaviour, base ignored */
++static int test_default_pid(void)
++{
++  uint16_t id = pick_icmp_id_from(0, 0);
++  uint16_t expected = (uint16_t)(getpid() & 0xffff);
++
++  if(id != expected)
++    {
++      printf("default_pid: expected 0x%04x, got 0x%04x\n",
++             (unsigned)expected, (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/* 2. Upper half [32768, 65535]: id must be >= 32768 */
++static int test_upper_half(void)
++{
++  uint16_t id = pick_icmp_id_from(32768, 32768);
++
++  if(id < 32768)
++    {
++      printf("upper_half: 0x%04x is below base 0x8000\n", (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/* 3. Lower half [0, 32767]: id must be <= 32767 */
++static int test_lower_half(void)
++{
++  uint16_t id = pick_icmp_id_from(0, 32768);
++
++  if(id >= 32768)
++    {
++      printf("lower_half: 0x%04x is outside [0, 0x7fff]\n", (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/* 4. Single-value range: id must equal base */
++static int test_single_value(void)
++{
++  uint16_t id = pick_icmp_id_from(0x1234, 1);
++
++  if(id != 0x1234)
++    {
++      printf("single_value: expected 0x1234, got 0x%04x\n", (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/* 5. Base ignored when range=0: pick_icmp_id_from(N, 0) == pick_icmp_id_from(0, 0) */
++static int test_base_ignored_without_range(void)
++{
++  uint16_t a = pick_icmp_id_from(0,     0);
++  uint16_t b = pick_icmp_id_from(32768, 0);
++
++  if(a != b)
++    {
++      printf("base_ignored_without_range: 0x%04x != 0x%04x\n",
++             (unsigned)a, (unsigned)b);
++      return -1;
++    }
++  return 0;
++}
++
++/* 6. Non-overlapping ranges never produce the same id */
++static int test_no_overlap(void)
++{
++  uint16_t lo = pick_icmp_id_from(0,     32768);
++  uint16_t hi = pick_icmp_id_from(32768, 32768);
++
++  if(lo >= 32768)
++    {
++      printf("no_overlap: lower-half id 0x%04x >= 0x8000\n", (unsigned)lo);
++      return -1;
++    }
++  if(hi < 32768)
++    {
++      printf("no_overlap: upper-half id 0x%04x < 0x8000\n", (unsigned)hi);
++      return -1;
++    }
++  if(lo == hi)
++    {
++      printf("no_overlap: both halves produced id 0x%04x\n", (unsigned)lo);
++      return -1;
++    }
++  return 0;
++}
++
++/* 7. Deterministic: same call always returns the same id for this process */
++static int test_deterministic(void)
++{
++  uint16_t a = pick_icmp_id_from(100, 1000);
++  uint16_t b = pick_icmp_id_from(100, 1000);
++
++  if(a != b)
++    {
++      printf("deterministic: got 0x%04x then 0x%04x\n",
++             (unsigned)a, (unsigned)b);
++      return -1;
++    }
++  return 0;
++}
++
++/* 8. random_icmp_id() stays within [base, base+range) after pick_icmp_id() */
++static int test_random_in_range(void)
++{
++  size_t i;
++  uint16_t id;
++
++  /* Activate upper-half slice via the production path */
++  setenv("SCAMPER_ICMP_ID_BASE",  "32768", 1);
++  setenv("SCAMPER_ICMP_ID_RANGE", "32768", 1);
++  pick_icmp_id();
++  unsetenv("SCAMPER_ICMP_ID_BASE");
++  unsetenv("SCAMPER_ICMP_ID_RANGE");
++
++  /* All random draws must stay in [32768, 65535] */
++  for(i = 0; i < 100; i++)
++    {
++      id = random_icmp_id();
++      if(id < 32768)
++        {
++          printf("random_in_range: 0x%04x outside [0x8000, 0xffff]\n",
++                 (unsigned)id);
++          return -1;
++        }
++    }
++
++  /* Unpartitioned: random_icmp_id() uses full 16-bit space */
++  pick_icmp_id();  /* no env vars set → unpartitioned */
++  for(i = 0; i < 100; i++)
++    random_icmp_id();  /* should not crash */
++
++  return 0;
++}
++
++/* ── main ─────────────────────────────────────────────────────────────────── */
++
++typedef struct sc_test
++{
++  const char *name;
++  int (*func)(void);
++} sc_test_t;
++
++int main(int argc, char *argv[])
++{
++  static const sc_test_t tests[] = {
++    { "default_pid",     test_default_pid     },
++    { "upper_half",      test_upper_half      },
++    { "lower_half",      test_lower_half      },
++    { "single_value",    test_single_value    },
++    { "base_ignored_without_range", test_base_ignored_without_range },
++    { "no_overlap",      test_no_overlap      },
++    { "deterministic",   test_deterministic   },
++    { "random_in_range", test_random_in_range },
++  };
++  size_t i, testc = sizeof(tests) / sizeof(tests[0]);
++
++  for(i = 0; i < testc; i++)
++    {
++      if(tests[i].func() != 0)
++        {
++          printf("unit fail %zu: %s\n", i, tests[i].name);
++          return -1;
++        }
++    }
++
++  printf("OK\n");
++  return 0;
++}
+diff --git a/tests/unit_icmp_id_concurrent.c b/tests/unit_icmp_id_concurrent.c
+new file mode 100644
+index 0000000..6c1288e
+--- /dev/null
++++ b/tests/unit_icmp_id_concurrent.c
+@@ -0,0 +1,332 @@
++/*
++ * unit_icmp_id_concurrent.c
++ *
++ * Integration tests for ICMP identifier assignment when two traceroutes
++ * (or pings) run concurrently to the same destination under ID-space
++ * partitioning.
++ *
++ * Background
++ * ──────────
++ * scamper_trace_do.c (and scamper_ping_do.c) follow this logic when setting
++ * up an ICMP-echo traceroute:
++ *
++ *   1. Try the default ID:  sport = icmp_id_hibit(scamper_pid_u16())
++ *      (ping uses scamper_pid_u16() directly)
++ *   2. If another task already owns that ID (same destination, same ID):
++ *        for i in 0..4:
++ *          sport = random_icmp_id()
++ *          if no conflict: break
++ *
++ * With ID-space partitioning active (SCAMPER_ICMP_ID_RANGE set), both the
++ * default ID and every random fallback must stay within [base, base+range).
++ * In particular, the 0x8000 bit that trace, tracelb and dealias historically
++ * set on the default ID must not push a lower-half instance into the upper
++ * half.  Without partitioning they may use the full 16-bit space.
++ *
++ * These tests simulate that collision path without a live scamper task
++ * scheduler, directly calling pick_icmp_id() and random_icmp_id() and
++ * asserting all results respect the slice boundaries.
++ *
++ * Test cases:
++ *  1. default_in_slice    — pick_icmp_id() result lies within [base, base+range)
++ *  2. fallback_in_slice   — all 5 random_icmp_id() fallbacks lie within the slice
++ *  3. fallbacks_vary      — random fallbacks produce distinct values across
++ *                           many simulated collisions (not a constant)
++ *  4. slices_disjoint     — lower-half IDs never appear in the upper-half slice
++ *                           and vice versa, across many draws
++ *  5. unpartitioned_default — without RANGE, pick_icmp_id() == getpid() & 0xffff
++ *                             and random_icmp_id() stays in full 16-bit space
++ *  6. hibit_lower_slice   — the trace/tracelb/dealias default ID of an instance
++ *                           in [0, 32768) stays below 0x8000
++ *  7. hibit_unpartitioned — without RANGE, icmp_id_hibit() sets 0x8000 exactly
++ *                           as scamper always has
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++#include "internal.h"
++
++#include <stdlib.h>
++
++#include "../scamper/scamper_icmp_id.h"
++#include "../utils.h"
++
++/* ── helpers ──────────────────────────────────────────────────────────────── */
++
++/*
++ * activate_slice: call pick_icmp_id() with the given base/range via env vars,
++ * mirroring what the deployment layer configures before scamper starts.
++ * Returns the ID that pick_icmp_id() selected (the default ID for this slice).
++ * After returning, the env vars are cleared; random_icmp_id() will still use
++ * the slice because pick_icmp_id() stored it in the module-level statics.
++ */
++static uint16_t activate_slice(uint16_t base, uint16_t range)
++{
++  char buf[16];
++  uint16_t id;
++  snprintf(buf, sizeof(buf), "%u", (unsigned)base);
++  setenv("SCAMPER_ICMP_ID_BASE", buf, 1);
++  snprintf(buf, sizeof(buf), "%u", (unsigned)range);
++  setenv("SCAMPER_ICMP_ID_RANGE", buf, 1);
++  id = pick_icmp_id();
++  unsetenv("SCAMPER_ICMP_ID_BASE");
++  unsetenv("SCAMPER_ICMP_ID_RANGE");
++  return id;
++}
++
++static int in_slice(uint16_t id, uint16_t base, uint16_t range)
++{
++  /* Use uint32 to avoid wraparound when base+range == 65536 */
++  return (uint32_t)id >= (uint32_t)base &&
++         (uint32_t)id <  (uint32_t)base + (uint32_t)range;
++}
++
++/* ── test functions ───────────────────────────────────────────────────────── */
++
++/*
++ * 1. The default ID from pick_icmp_id() lies within the allocated slice.
++ *    pid_u16 comes from pick_icmp_id(), so the check is on that value.
++ */
++static int test_default_in_slice(void)
++{
++  uint16_t id = activate_slice(32768, 32768);
++
++  if(!in_slice(id, 32768, 32768))
++    {
++      printf("default_in_slice: 0x%04x not in [0x8000, 0xffff]\n",
++             (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/*
++ * 2. All 5 random fallbacks produced by random_icmp_id() lie within the slice.
++ *    Mirrors the for(i=0; i<5; i++) loop in trace_do.c and ping_do.c.
++ */
++static int test_fallback_in_slice(void)
++{
++  int i, iter;
++  uint16_t id;
++
++  activate_slice(32768, 32768);
++
++  /* Run 200 simulated collision sequences (each with 5 fallback attempts). */
++  for(iter = 0; iter < 200; iter++)
++    {
++      for(i = 0; i < 5; i++)
++        {
++          id = random_icmp_id();
++          if(!in_slice(id, 32768, 32768))
++            {
++              printf("fallback_in_slice: iter=%d attempt=%d "
++                     "0x%04x not in [0x8000, 0xffff]\n",
++                     iter, i, (unsigned)id);
++              return -1;
++            }
++        }
++    }
++  return 0;
++}
++
++/*
++ * 3. Random fallbacks are not constant — they vary across repeated calls.
++ *    If random_icmp_id() always returned the same value, the collision
++ *    avoidance loop could never make progress.
++ */
++static int test_fallbacks_vary(void)
++{
++  int i;
++  uint16_t first, id;
++  int saw_different = 0;
++
++  activate_slice(32768, 32768);
++  first = random_icmp_id();
++
++  for(i = 0; i < 200; i++)
++    {
++      id = random_icmp_id();
++      if(id != first)
++        {
++          saw_different = 1;
++          break;
++        }
++    }
++
++  if(!saw_different)
++    {
++      printf("fallbacks_vary: all 200 calls returned the same value 0x%04x\n",
++             (unsigned)first);
++      return -1;
++    }
++  return 0;
++}
++
++/*
++ * 4. The two slices are disjoint: IDs generated for the lower half never
++ *    appear in the upper half, and vice versa.  This covers the cross-instance
++ *    guarantee: if one scamper uses [0, 32768) and another uses [32768, 65536),
++ *    their concurrent traceroutes — including random fallbacks — cannot collide.
++ */
++static int test_slices_disjoint(void)
++{
++  int i;
++  uint16_t id;
++
++  /* Lower slice: all draws must be < 32768 */
++  id = activate_slice(0, 32768);
++  if(id >= 32768)
++    {
++      printf("slices_disjoint: lower-half pick_icmp_id 0x%04x >= 0x8000\n",
++             (unsigned)id);
++      return -1;
++    }
++  for(i = 0; i < 500; i++)
++    {
++      id = random_icmp_id();
++      if(id >= 32768)
++        {
++          printf("slices_disjoint: lower-half random_icmp_id 0x%04x >= 0x8000"
++                 " (draw %d)\n", (unsigned)id, i);
++          return -1;
++        }
++    }
++
++  /* Upper slice: all draws must be >= 32768 */
++  id = activate_slice(32768, 32768);
++  if(id < 32768)
++    {
++      printf("slices_disjoint: upper-half pick_icmp_id 0x%04x < 0x8000\n",
++             (unsigned)id);
++      return -1;
++    }
++  for(i = 0; i < 500; i++)
++    {
++      id = random_icmp_id();
++      if(id < 32768)
++        {
++          printf("slices_disjoint: upper-half random_icmp_id 0x%04x < 0x8000"
++                 " (draw %d)\n", (unsigned)id, i);
++          return -1;
++        }
++    }
++  return 0;
++}
++
++/*
++ * 5. Without SCAMPER_ICMP_ID_RANGE set, pick_icmp_id() returns the classic
++ *    getpid() & 0xffff and random_icmp_id() draws from the full 16-bit space
++ *    (no range restriction, no crash).
++ */
++static int test_unpartitioned_default(void)
++{
++  uint16_t id;
++  uint16_t expected = (uint16_t)(getpid() & 0xffff);
++  int i;
++
++  /* Ensure no range env vars are set */
++  unsetenv("SCAMPER_ICMP_ID_BASE");
++  unsetenv("SCAMPER_ICMP_ID_RANGE");
++  id = pick_icmp_id();
++
++  if(id != expected)
++    {
++      printf("unpartitioned_default: expected 0x%04x, got 0x%04x\n",
++             (unsigned)expected, (unsigned)id);
++      return -1;
++    }
++
++  /* random_icmp_id() must not crash and may return any 16-bit value */
++  for(i = 0; i < 100; i++)
++    random_icmp_id();
++
++  return 0;
++}
++
++/*
++ * 6. The default ICMP ID used by trace, tracelb and dealias goes through
++ *    icmp_id_hibit().  For an instance assigned the lower half, it must stay
++ *    below 0x8000, otherwise it lands in the other instance's slice.
++ */
++static int test_hibit_lower_slice(void)
++{
++  uint16_t pid_u16 = activate_slice(0, 32768);
++  uint16_t id = icmp_id_hibit(pid_u16);
++
++  if(!in_slice(id, 0, 32768))
++    {
++      printf("hibit_lower_slice: 0x%04x not in [0x0000, 0x7fff]\n",
++             (unsigned)id);
++      return -1;
++    }
++
++  /* and the upper half keeps its default ID unchanged */
++  pid_u16 = activate_slice(32768, 32768);
++  id = icmp_id_hibit(pid_u16);
++  if(id != pid_u16 || !in_slice(id, 32768, 32768))
++    {
++      printf("hibit_lower_slice: upper-half 0x%04x changed to 0x%04x\n",
++             (unsigned)pid_u16, (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/*
++ * 7. Without partitioning, icmp_id_hibit() sets the high bit, so the default
++ *    trace/tracelb/dealias ICMP ID is unchanged from classic scamper.
++ */
++static int test_hibit_unpartitioned(void)
++{
++  uint16_t pid_u16, id;
++
++  unsetenv("SCAMPER_ICMP_ID_BASE");
++  unsetenv("SCAMPER_ICMP_ID_RANGE");
++  pid_u16 = pick_icmp_id();
++  id = icmp_id_hibit(pid_u16);
++
++  if(id != (uint16_t)(pid_u16 | 0x8000))
++    {
++      printf("hibit_unpartitioned: expected 0x%04x, got 0x%04x\n",
++             (unsigned)(pid_u16 | 0x8000), (unsigned)id);
++      return -1;
++    }
++  return 0;
++}
++
++/* ── main ─────────────────────────────────────────────────────────────────── */
++
++typedef struct sc_test
++{
++  const char *name;
++  int (*func)(void);
++} sc_test_t;
++
++int main(int argc, char *argv[])
++{
++  static const sc_test_t tests[] = {
++    { "default_in_slice",      test_default_in_slice      },
++    { "fallback_in_slice",     test_fallback_in_slice      },
++    { "fallbacks_vary",        test_fallbacks_vary         },
++    { "slices_disjoint",       test_slices_disjoint        },
++    { "unpartitioned_default", test_unpartitioned_default  },
++    { "hibit_lower_slice",     test_hibit_lower_slice      },
++    { "hibit_unpartitioned",   test_hibit_unpartitioned    },
++  };
++  size_t i, testc = sizeof(tests) / sizeof(tests[0]);
++
++  random_seed();
++
++  for(i = 0; i < testc; i++)
++    {
++      if(tests[i].func() != 0)
++        {
++          printf("unit fail %zu: %s\n", i, tests[i].name);
++          return -1;
++        }
++    }
++
++  printf("OK\n");
++  return 0;
++}
+-- 
+2.43.0
+
